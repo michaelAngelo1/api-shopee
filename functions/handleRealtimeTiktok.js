@@ -60,16 +60,14 @@ async function getOrderList(brand, shopCipher, accessToken) {
         const secondsPassedToday = (nowSeconds + jakartaOffset) % 86400;
         const JAKARTA_MIDNIGHT_TS = nowSeconds - secondsPassedToday;
 
-        const createTimeFrom = JAKARTA_MIDNIGHT_TS;
-        const createTimeTo = nowSeconds;
         let orderTotal = 0;
         let orders = [];
 
         while(keepFetching) {
             const requestBody = {
-                create_time_ge: createTimeFrom,
-                create_time_lt: createTimeTo,
-            }
+                create_time_ge: JAKARTA_MIDNIGHT_TS - 43200, // 12 hours before midnight
+                create_time_lt: nowSeconds,
+            };
 
             const timestamp = Math.floor(Date.now() / 1000);
             const queryParams = {
@@ -128,35 +126,33 @@ async function getOrderList(brand, shopCipher, accessToken) {
         // If is_cod = false, then pay_time can not be empty.
         console.log("Order total on brand: ", brand, " length: ", orderTotal);
 
-        await processOrdersGMV(brand, orders, "TIKTOK_SHOP");
-        await processOrdersGMV(brand, orders, "TOKOPEDIA");
+        await processOrdersGMV(brand, orders, "TIKTOK_SHOP", JAKARTA_MIDNIGHT_TS, nowSeconds);
+        await processOrdersGMV(brand, orders, "TOKOPEDIA", JAKARTA_MIDNIGHT_TS, nowSeconds);
     } catch (e) {
         console.log("[TIKTOK-REALTIME] Error getting realtime tiktok data on brand: ", brand);
         console.log(e.response?.data?.message || e.message || e);
     }
 }
 
-async function processOrdersGMV(brand, orders, commerce) {
-    const tiktokOnlyOrders = orders.filter(o => o.commerce_platform === commerce);
-    
-    let cleanedOrdersNonCOD = tiktokOnlyOrders.filter(o => {
-        return o.is_cod === false && o.paid_time > 0;
-    });
+async function processOrdersGMV(brand, orders, commerce, dayStartTs, dayEndTs) {
+    const channelOrders = orders.filter(o => o.commerce_platform === commerce);
 
-    let cleanedOrdersCOD = tiktokOnlyOrders.filter(o => {
-        return o.is_cod === true && o.status !== "UNPAID";
+    const totalCleanedOrders = channelOrders.filter(o => {
+        if (o.is_cod) {
+            return o.status !== "UNPAID" && o.create_time >= dayStartTs && o.create_time < dayEndTs;
+        }
+        return o.paid_time >= dayStartTs && o.paid_time < dayEndTs;
     });
-
-    let totalCleanedOrders = cleanedOrdersNonCOD.concat(cleanedOrdersCOD);
 
     let totalAmount = 0;
-    totalCleanedOrders.forEach(o => {
-        totalAmount += parseFloat(o.payment.sub_total) + parseFloat(o.payment.platform_discount);
-    });
-    console.log("Total amount GMV: ", totalAmount, "on commerce: ", commerce, " brand: ", brand);
-    
-    let marketplace = commerce == "TIKTOK_SHOP" ? "TikTok" : "Tokopedia";
-    await handleMergeRealtime(brand, marketplace, totalAmount, totalCleanedOrders.length)
+    for (const o of totalCleanedOrders) {
+        totalAmount += parseFloat(o.payment.total_amount) - parseFloat(o.payment.tax || 0);
+    }
+
+    console.log("Total amount GMV:", totalAmount, "orders:", totalCleanedOrders.length, "on commerce:", commerce, "brand:", brand);
+
+    const marketplace = commerce === "TIKTOK_SHOP" ? "TikTok" : "Tokopedia";
+    await handleMergeRealtime(brand, marketplace, totalAmount, totalCleanedOrders.length);
 }
 
 async function mainRealtimeTiktok(brand) {
@@ -179,7 +175,7 @@ export async function parentRealtimeTiktok() {
         "SHRD", 
         "Miss Daisy", 
         "Polynia", 
-        // "CHESS",
+        "CHESS",
         "Cléviant", 
         "Mossèru", 
         "Evoke", 
@@ -188,7 +184,7 @@ export async function parentRealtimeTiktok() {
         "Swissvita",
         "G-Belle", 
         "Past Nine", 
-        // "Nutri & Beyond", 
+        "Nutri & Beyond", 
         "Ivy & Lily", 
         "Naruko",
         "Relove", 
@@ -209,4 +205,4 @@ export async function parentRealtimeTiktok() {
 }
 
 // Uncomment for production.
-// await parentRealtimeTiktok();
+await parentRealtimeTiktok();
