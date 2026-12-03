@@ -205,4 +205,4 @@ export async function parentRealtimeTiktok() {
 }
 
 // Uncomment for production.
-await parentRealtimeTiktok();
+// await parentRealtimeTiktok();
