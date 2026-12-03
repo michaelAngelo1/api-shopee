@@ -93,6 +93,27 @@ function pickAuthIndex(key, count) {
     return h % count;
 }
 
+// Retry transient Sheets failures (429 rate limit, 5xx, network) with exponential backoff + jitter.
+const RETRYABLE_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE']);
+function isRetryable(e) {
+    const status = e?.response?.status ?? e?.status ?? e?.code;
+    if (typeof status === 'number') return status === 429 || status >= 500;
+    return RETRYABLE_CODES.has(e?.code) || e?.name === 'TimeoutError';
+}
+
+async function withRetry(fn, label, maxAttempts = 5) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await fn();
+        } catch (e) {
+            if (attempt >= maxAttempts || !isRetryable(e)) throw e;
+            const delay = 1000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 1000);
+            console.log(`[MERGE-REALTIME] ${label} failed (attempt ${attempt}/${maxAttempts}, ${e?.response?.status ?? e?.code ?? e.message}). Retrying in ${delay}ms`);
+            await new Promise(r => setTimeout(r, delay));
+        }
+    }
+}
+
 // Column letter (A, B, C...) for a header name on a sheet (sheets here have < 26 columns).
 function colLetter(sheet, header) {
     const idx = sheet.headerValues.indexOf(header);
@@ -122,16 +143,17 @@ export async function handleMergeRealtime(brand, marketplace, sales_value, order
         const auth = auths[pickAuthIndex(`${brand}|${marketplace}`, auths.length)];
 
         const doc = new GoogleSpreadsheet(prodSheetId, auth);
-        await doc.loadInfo();
+        const tag = `${brand}/${marketplace}`;
+        await withRetry(() => doc.loadInfo(), `loadInfo ${tag}`);
 
         const sheetRawData = doc.sheetsByIndex[0];
         const sheetSalesCount = doc.sheetsByIndex[1];
         const sheetLastUpdated = doc.sheetsByIndex[2];
 
         const [rowsRawData, rowsSalesCount, rowsLastUpdated] = await Promise.all([
-            sheetRawData.getRows(),
-            sheetSalesCount.getRows(),
-            sheetLastUpdated.getRows(),
+            withRetry(() => sheetRawData.getRows(), `getRows RawData ${tag}`),
+            withRetry(() => sheetSalesCount.getRows(), `getRows SalesCount ${tag}`),
+            withRetry(() => sheetLastUpdated.getRows(), `getRows LastUpdated ${tag}`),
         ]);
 
         const now = new Date();
@@ -171,14 +193,15 @@ export async function handleMergeRealtime(brand, marketplace, sales_value, order
             return;
         }
 
-        await auth.request({
+        // Idempotent (absolute cell ranges), so retrying the write is safe.
+        await withRetry(() => auth.request({
             url: `https://sheets.googleapis.com/v4/spreadsheets/${prodSheetId}/values:batchUpdate`,
             method: 'POST',
             data: {
                 valueInputOption: 'USER_ENTERED',
                 data,
             },
-        });
+        }), `batchUpdate ${tag}`);
 
     } catch (e) {
         const apiMsg = e?.response?.data?.error?.message;
